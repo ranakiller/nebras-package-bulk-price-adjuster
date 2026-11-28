@@ -17,7 +17,7 @@ Modes in the popup:
 |---|---|
 | Room Prices | add / subtract an amount on room prices and child / infant prices |
 | Ticket Costs | adult / child / infant fares (add / subtract, or tick **Exact fare**) and the **Service Provider** by PNR |
-| Exact Prices | paste a price table, set exact room prices |
+| Exact Prices | upload a CSV (`UG, UP, Market Sharing, Market Quad, Market Triple, Market Double`; packages matched by UP code), or paste a price table |
 | Active | activate / deactivate groups, optionally fix Display Order in the same visit |
 | Dates / Baggage | Booking End Date + Ticket Date = departure date; baggage per PNR (`4SQ3D4  20/30 KG`) |
 

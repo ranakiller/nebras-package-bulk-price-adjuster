@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nebras Package Bulk Price Adjuster
 // @namespace    nebras-tools
-// @version      20.9
+// @version      21.0
 // @description  Alt+Shift+G (one hotkey: group list = all groups, inside a group = that group) bulk-edit package/group data: room prices, child/infant, ticket costs, exact prices, activate/deactivate groups; optional PNR filter
 // @match        https://setup.nebraspk.com/*
 // @noframes
@@ -820,17 +820,168 @@
       }
 
       log(`--- Package ${i + 1} of ${buttonCount} (exact price) ---`);
-      btn.click();
-      await waitForPackagePopupField(ROOM_FIELD_LABELS[0]);
-      await sleep(STEP_DELAY);
-
-      await applyExactPricesToOpenPackagePopup(row, childValue, infantValue);
-      clickOkOnPackagePopup();
-
-      await waitForPackagePopupFieldGone(ROOM_FIELD_LABELS[0]);
-      await sleep(STEP_DELAY);
+      await openPackageAndSetPrices(btn, row, childValue, infantValue);
     }
     log('Exact price entry done.');
+  }
+
+  // Opens one package row, sets its prices (`row` = [sharing/quint, quad, triple, double],
+  // null = leave that box) and presses OK.
+  async function openPackageAndSetPrices(btn, row, childValue, infantValue) {
+    btn.click();
+    await waitForPackagePopupField(ROOM_FIELD_LABELS[0]);
+    await sleep(STEP_DELAY);
+
+    await applyExactPricesToOpenPackagePopup(row, childValue, infantValue);
+    clickOkOnPackagePopup();
+
+    await waitForPackagePopupFieldGone(ROOM_FIELD_LABELS[0]);
+    await sleep(STEP_DELAY);
+  }
+
+  // ---------------- Exact prices from a CSV file ----------------
+  // Columns (found by their header name): UG, UP, Market Sharing, Market Quad, Market Triple,
+  // Market Double - one line per package. Sharing goes into BOTH Sharing and Quint Room. A 0
+  // (or an empty cell) leaves that box as it is. Packages are matched by PACKAGE CODE, never
+  // by their position in the list.
+
+  // "UP-112208" / "up112208" / "112208" -> "112208"; anything else -> ''.
+  function pkgCode(x) {
+    const m = String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '').match(/^(?:UP)?(\d+)$/);
+    return m ? m[1] : '';
+  }
+
+  function splitDelimited(line, delim) {
+    const out = [];
+    let cur = '', quoted = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === '"') { if (quoted && line[i + 1] === '"') { cur += '"'; i++; } else quoted = !quoted; }
+      else if (c === delim && !quoted) { out.push(cur); cur = ''; }
+      else cur += c;
+    }
+    out.push(cur);
+    return out.map((x) => x.trim());
+  }
+
+  // -> { groups: Map(group digits -> Map(package digits -> [sharing, quad, triple, double])),
+  //      packages, zeros, errors: [] }. ANY error means the file is not used at all.
+  function parsePriceCsv(text) {
+    const result = { groups: new Map(), packages: 0, zeros: 0, errors: [] };
+    const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+    const first = lines.findIndex((l) => l.trim());
+    if (first < 0) { result.errors.push('The file is empty.'); return result; }
+    const headLine = lines[first];
+    const delim = headLine.includes('\t') ? '\t' : (headLine.includes(';') && !headLine.includes(',')) ? ';' : ',';
+    const head = splitDelimited(headLine, delim).map((h) => h.toLowerCase());
+    const find = (re) => head.findIndex((h) => re.test(h));
+    const col = { ug: find(/^ug$|group/), up: find(/^up$|package/), sharing: find(/sharing/), quad: find(/quad/), triple: find(/triple/), double: find(/double/) };
+    const missing = Object.keys(col).filter((k) => col[k] < 0);
+    if (missing.length) { result.errors.push('Column(s) not found in the first line: ' + missing.join(', ') + '. Expected: UG, UP, Market Sharing, Market Quad, Market Triple, Market Double.'); return result; }
+
+    const seen = new Map(); // package -> "group|prices"
+    for (let i = first + 1; i < lines.length; i++) {
+      if (!lines[i].replace(/[,;\s"]/g, '')) continue; // blank line (Excel leaves ",,,,,")
+      const cells = splitDelimited(lines[i], delim);
+      const where = 'Line ' + (i + 1) + ': ';
+      const ug = canonKey(cells[col.ug]);
+      const up = pkgCode(cells[col.up]);
+      if (!/^\d{6}$/.test(ug)) { result.errors.push(where + 'group code "' + (cells[col.ug] || '') + '" is not a UG number'); continue; }
+      if (!up) { result.errors.push(where + 'package code "' + (cells[col.up] || '') + '" is not a UP number'); continue; }
+      const prices = [];
+      let bad = null, zeros = 0;
+      for (const k of ['sharing', 'quad', 'triple', 'double']) {
+        const raw = String(cells[col[k]] || '').replace(/[,\s]/g, '');
+        if (raw === '') { prices.push(null); continue; }
+        if (!/^\d+(\.\d+)?$/.test(raw)) { bad = k + ' price "' + cells[col[k]] + '" is not a number'; break; }
+        const n = Number(raw);
+        if (n === 0) zeros++;
+        prices.push(n === 0 ? null : n);
+      }
+      if (bad) { result.errors.push(where + bad); continue; }
+      const sig = ug + '|' + prices.join(',');
+      if (seen.has(up)) { if (seen.get(up) !== sig) result.errors.push(where + 'package UP-' + up + ' appears twice with different values'); continue; }
+      seen.set(up, sig);
+      if (!result.groups.has(ug)) result.groups.set(ug, new Map());
+      result.groups.get(ug).set(up, prices);
+      result.packages++;
+      result.zeros += zeros;
+    }
+    if (!result.packages && !result.errors.length) result.errors.push('No package lines found.');
+    return result;
+  }
+
+  function packageCodeOfRow(rowEl, codeX) {
+    const fromCell = pkgCode(getCellTextByColumnRange(rowEl, codeX));
+    if (fromCell) return fromCell;
+    const m = String(rowEl ? (rowEl.innerText || rowEl.textContent || '') : '').match(/UP-?\s?(\d{4,})/i);
+    return m ? m[1] : '';
+  }
+
+  // The packages of the open group that are in `pkgMap` (package digits -> prices). `label`
+  // names the group in the log. Returns how many of them were found on screen.
+  async function applyCsvPricesInView(pkgMap, label, stats, reportMissing = true) {
+    await ensurePackagesTab();
+    const cols = getPackageGridColumns();
+    const codeX = getColumnXRange('Package Code');
+    const done = new Set();
+    for (let guard = 0; guard < 500; guard++) {
+      let hit = null;
+      for (const btn of getVisibleEditButtons()) { // re-query: the grid re-renders after each save
+        const rowEl = btn.closest('tr');
+        const up = packageCodeOfRow(rowEl, codeX);
+        if (up && pkgMap.has(up) && !done.has(up)) { hit = { btn, rowEl, up }; break; }
+      }
+      if (!hit) break;
+      done.add(hit.up);
+      const row = pkgMap.get(hit.up);
+      if (!exactPriceRowNeedsChange(readPackageGridValues(hit.rowEl, cols), row, null, null)) {
+        log('--- UP-' + hit.up + ' (' + label + '): already matches — skipping ---');
+        stats.same++;
+        continue;
+      }
+      log('--- UP-' + hit.up + ' (' + label + ') ---');
+      await openPackageAndSetPrices(hit.btn, row, null, null);
+      stats.changed++;
+    }
+    if (reportMissing) {
+      const missing = Array.from(pkgMap.keys()).filter((u) => !done.has(u)).map((u) => 'UP-' + u);
+      if (missing.length) {
+        log('In the CSV but NOT on this group\'s package list (' + label + '):', missing.join(', '));
+        stats.missing.push(...missing.map((u) => u + ' (' + label + ')'));
+      }
+    }
+    return done.size;
+  }
+
+  // All groups: the groups of the file, in file order, sold-out ones included (the page's PNR /
+  // duration boxes are not used).
+  async function runAllGroupsCsvPrices(csv, fileName) {
+    log('=== FULL RUN: exact prices from CSV "' + fileName + '": ' + csv.groups.size + ' group(s), ' + csv.packages + ' package(s) ===');
+    const stats = { changed: 0, same: 0, missing: [] };
+    const visited = new Set();
+    await forEachVisibleGroup(async (ctx) => {
+      const g = canonKey(ctx && ctx.key);
+      const pkgMap = csv.groups.get(g);
+      if (!pkgMap) { log('No CSV lines for this group — left as is'); return; }
+      visited.add(g);
+      await applyCsvPricesInView(pkgMap, 'UG-' + g, stats);
+    }, { sectorDateList: Array.from(csv.groups.keys()).join('\n'), includeFull: true });
+    const noGroup = Array.from(csv.groups.keys()).filter((g) => !visited.has(g)).map((g) => 'UG-' + g);
+    if (noGroup.length) log('Groups in the CSV that were NOT on this list (check the page filter / pages):', noGroup.join(', '));
+    log('=== CSV prices done. Packages changed:', stats.changed, '| already right:', stats.same, '| not found in their group:', stats.missing.length, '| groups not on the list:', noGroup.length, '===');
+    if (stats.missing.length) log('Packages not found:', stats.missing.join(', '));
+  }
+
+  // Current view: the packages on screen that appear anywhere in the file.
+  async function runCurrentCsvPrices(csv, fileName) {
+    log('=== Exact prices from CSV "' + fileName + '", the open group ===');
+    const all = new Map();
+    for (const m of csv.groups.values()) for (const [up, prices] of m) all.set(up, prices);
+    const stats = { changed: 0, same: 0, missing: [] };
+    const found = await applyCsvPricesInView(all, 'open group', stats, false);
+    if (!found) log('None of the packages on this screen is in the CSV file.');
+    log('=== CSV prices done. Packages changed:', stats.changed, '| already right:', stats.same, '===');
   }
 
   // Full run: iterate every group in the list, open it, adjust every package
@@ -1757,9 +1908,9 @@
     },
     exact: {
       label: 'Exact Prices',
-      current: 'Paste room price rows (one per package, same order as on screen) and/or set a flat Child/Infant value applied to every package.',
-      allGroups: 'Same as above, but opens every group, applies, Save and Close, next group. Only use the pasted table if every group has the same packages in the same order.',
-      common: 'Leave the table blank to skip room prices entirely. Leave a Child/Infant box blank to skip that field. Any combination is fine.',
+      current: 'Choose a CSV file (packages matched by their UP code), or paste room price rows (one per package, same order as on screen) and/or set a flat Child/Infant value applied to every package.',
+      allGroups: 'With a CSV file: opens the groups listed in it (sold-out ones included), sets each package by its UP code, Save and Close, next group. Without a file: the pasted rows are applied to every group - only use them if every group has the same packages in the same order.',
+      common: 'CSV: Sharing goes into Sharing and Quint Room; a 0 leaves that box as it is. Pasted table: leave it blank to skip room prices; a blank Child/Infant box is skipped.',
     },
   };
 
@@ -1830,12 +1981,17 @@
         </div>
 
         <div id="bpa-panel-exact" class="bpa-panel">
+          <label>Prices from a CSV file — optional (UG, UP, Market Sharing, Market Quad, Market Triple, Market Double)</label>
+          <input type="file" id="bpa-csv-file" accept=".csv,.txt" style="margin-bottom:6px;color:#ddd;" />
+          <div id="bpa-csv-info" style="font-size:12px;color:#aaa;margin-bottom:12px;white-space:pre-wrap;"></div>
+          <div id="bpa-exact-manual">
           <label>Paste room price rows (optional)</label>
           <textarea id="bpa-exact-textarea" rows="8" spellcheck="false"></textarea>
           <label>Child Without Bed — exact (optional)</label>
           <input class="bpa-field-input" id="bpa-exact-child" type="number" step="500" />
           <label>Infant Price — exact (optional)</label>
           <input class="bpa-field-input" id="bpa-exact-infant" type="number" step="500" />
+          </div>
         </div>
 
         <div id="bpa-panel-active" class="bpa-panel">
@@ -1936,17 +2092,39 @@
       if (first) { first.focus(); if (first.select) first.select(); }
     }
 
+    let csvData = null, csvName = ''; // the CSV chosen in Exact Prices (parsed), if any
+
     // Ticket Costs with provider rows: THEIR PNRs decide the groups, so the PNR filter box is not used.
     function syncPnrBox() {
       if (!isAllGroups) return;
       const sec = overlay.querySelector('#bpa-sectordate-section');
       const rowsBox = mode === 'ticket' ? '#bpa-provider-textarea' : mode === 'dates' ? '#bpa-baggage-textarea' : null;
-      const used = !(rowsBox && overlay.querySelector(rowsBox).value.trim());
+      const csvDecides = mode === 'exact' && !!csvData; // the file also replaces the duration filter
+      const used = !csvDecides && !(rowsBox && overlay.querySelector(rowsBox).value.trim());
       sec.style.opacity = used ? '1' : '0.4';
-      sec.title = used ? '' : 'Not used: the PNRs of the rows below decide the groups.';
+      sec.title = used ? '' : csvDecides ? 'Not used: the CSV file decides the groups.' : 'Not used: the PNRs of the rows below decide the groups.';
+      overlay.querySelector('#bpa-duration-section').style.opacity = csvDecides ? '0.4' : '1';
     }
     overlay.querySelector('#bpa-provider-textarea').addEventListener('input', syncPnrBox);
     overlay.querySelector('#bpa-baggage-textarea').addEventListener('input', syncPnrBox);
+    overlay.querySelector('#bpa-csv-file').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      const info = overlay.querySelector('#bpa-csv-info');
+      csvData = null;
+      csvName = '';
+      info.textContent = '';
+      if (file) {
+        csvData = parsePriceCsv(await file.text());
+        csvName = file.name;
+        const errs = csvData.errors;
+        info.textContent = errs.length
+          ? 'Cannot use this file:\n' + errs.slice(0, 8).join('\n') + (errs.length > 8 ? '\n… and ' + (errs.length - 8) + ' more' : '')
+          : csvData.groups.size + ' group(s), ' + csvData.packages + ' package(s) read. ' + csvData.zeros + ' price(s) are 0 and will be left as they are. The table and the Child / Infant boxes below are not used.';
+        info.style.color = errs.length ? '#e57373' : '#8fd18f';
+      }
+      overlay.querySelector('#bpa-exact-manual').style.opacity = csvData ? '0.4' : '1';
+      syncPnrBox();
+    });
 
     // The three fare boxes say what they mean: exact fare, or add / subtract.
     function syncTicketLabels() {
@@ -2043,6 +2221,18 @@
         if (isAllGroups) runWithLogDownload('dates-baggage-all-groups', () => runAllGroupsDatesBaggage(doDates, baggageRows, durationFilter(), sectorDateFilter()));
         else runWithLogDownload('dates-baggage-current', () => runCurrentDatesBaggage(doDates, baggageText));
       } else if (mode === 'exact') {
+        if (csvData) { // a CSV file was chosen: it alone decides groups, packages and prices
+          if (csvData.errors.length) { flashError(overlay.querySelector('#bpa-csv-file')); return; }
+          const csv = csvData, name = csvName;
+          const what = isAllGroups
+            ? csv.packages + ' package(s) in ' + csv.groups.size + ' group(s)'
+            : 'the packages of the OPEN group that are in the file';
+          if (!confirm('Write the prices of "' + name + '" to ' + what + '?')) return;
+          closePopup();
+          if (isAllGroups) runWithLogDownload('csv-prices-all-groups', () => runAllGroupsCsvPrices(csv, name));
+          else runWithLogDownload('csv-prices-current', () => runCurrentCsvPrices(csv, name));
+          return;
+        }
         const textareaEl = overlay.querySelector('#bpa-exact-textarea');
         const childEl = overlay.querySelector('#bpa-exact-child');
         const infantEl = overlay.querySelector('#bpa-exact-infant');
@@ -2133,5 +2323,5 @@
   window.fixDisplayOrderAllGroups = runAllGroupsFixDisplayOrder;
   window.fixDatesBaggageAllGroups = runAllGroupsDatesBaggage;
 
-  log('Ready (v20.9). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
+  log('Ready (v21.0). Exact Prices can read a CSV file (UG, UP, Market Sharing / Quad / Triple / Double). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
 })();
