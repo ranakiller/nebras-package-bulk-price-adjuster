@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nebras Package Bulk Price Adjuster
 // @namespace    nebras-tools
-// @version      21.0
+// @version      21.1
 // @description  Alt+Shift+G (one hotkey: group list = all groups, inside a group = that group) bulk-edit package/group data: room prices, child/infant, ticket costs, exact prices, activate/deactivate groups; optional PNR filter
 // @match        https://setup.nebraspk.com/*
 // @noframes
@@ -469,6 +469,36 @@
     return set;
   }
 
+  // After "Save and Close" the group list needs time to come back (a slow save can take much
+  // longer than a few seconds). The next group is picked ONLY when the list is really there:
+  // no "Save and Close" on screen, and group rows (or "No data to display").
+  const LIST_BACK_TIMEOUT = 120000;
+  const LIST_LOADING_GRACE = 15000; // rows on screen this long count even if a loading panel still shows
+  function groupListShowing() {
+    if (findVisibleByExactText(document, 'Save and Close')) return false; // still on the group form
+    return getVisibleEditButtons().some((b) => /UG-\d{4,}/i.test((b.closest('tr') || {}).textContent || ''))
+      || !!findVisibleByExactText(document, 'No data to display');
+  }
+
+  // Waits until the list has been there for a moment. A list that does not come back STOPS the
+  // run with an error - it must never look like a finished run.
+  async function waitForGroupList(label, timeoutMs = LIST_BACK_TIMEOUT) {
+    const t0 = Date.now();
+    let listSince = 0, quietSince = 0; // list on screen since / on screen AND not loading since
+    while (Date.now() - t0 < timeoutMs) {
+      const now = Date.now();
+      const shown = groupListShowing();
+      listSince = shown ? (listSince || now) : 0;
+      quietSince = shown && !dxLoadingVisible() ? (quietSince || now) : 0;
+      // normally: there and quiet for a moment. A loading panel that never goes away cannot block the run.
+      if ((quietSince && now - quietSince >= 800) || (listSince && now - listSince >= LIST_LOADING_GRACE)) return;
+      await sleep(200);
+    }
+    const msg = 'STOPPED: the group list did not come back after saving ' + label + ' (waited ' + Math.round(timeoutMs / 1000) + ' seconds). Check that group, then run again.';
+    log(msg);
+    throw new Error(msg);
+  }
+
   // Shared "all groups" loop: goes through every visible group, skips any with
   // Available Seats <= 0, and (if `durationFilter` is set) skips any whose
   // title-derived trip duration doesn't satisfy the comparator — all without
@@ -491,18 +521,19 @@
     }
     // sectorDateList is now the pasted PNR text (a string) or null.
     const tokens = (typeof sectorDateList === 'string' && sectorDateList.trim()) ? pnrTokens(sectorDateList) : null;
-    const pnrX = tokens ? getColumnXRange('PNR') : null;
     const pnrHits = new Set();
     if (tokens) log('PNR filter active: groups are opened in the order the PNRs were pasted (' + tokens.length + ' words read from the paste)');
 
-    const codeX = getColumnXRange('Group Code');
     const seen = new Set(); // Group Codes already looked at in this run
     let n = 0;              // how many rows were looked at
     let emptyChecks = 0;
 
     for (let guard = 0; guard < 5000; guard++) {
       let btn = null, rowEl = null, key = null, hitTok = null;
-      // re-query: the list re-renders after every save
+      // re-query: the list re-renders after every save - and may come back laid out differently,
+      // so the column positions are read again too
+      const codeX = getColumnXRange('Group Code');
+      const pnrX = tokens ? getColumnXRange('PNR') : null;
       const rowsNow = getVisibleEditButtons().map((b) => { const r = b.closest('tr'); return { b, r, k: groupRowKey(r, codeX) }; });
       if (tokens) {
         // PNR filter: the FIRST pasted PNR that still has an unvisited row on the page decides the next group.
@@ -556,10 +587,10 @@
       await processFn({ pnr: hitTok, key });
 
       clickSaveAndClose();
-      await waitForTextGone('Save and Close');
+      await waitForGroupList(key);
       await sleep(GROUP_DELAY);
     }
-    log('Looked at', n, 'group rows.');
+    log('Looked at', n, 'group rows. Rows on the list at the end:', getVisibleEditButtons().length);
 
     if (tokens) {
       // Typo check: pasted codes that look like a PNR (6 characters, letter + digit) or a
@@ -1356,6 +1387,8 @@
     for (const doc of getAllDocuments()) {
       for (const el of Array.from(doc.querySelectorAll('.dxlpLoadingPanel, .dxlpLoadingPanelWithShadow, [id*="LoadingPanel"]'))) {
         if (!/LoadingPanel|dxlpLoading/i.test((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''))) continue;
+        const st = el.ownerDocument.defaultView.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
         const r = el.getBoundingClientRect();
         if (r.width >= 8 && r.height >= 8 && isVisible(el)) return true;
       }
@@ -2323,5 +2356,5 @@
   window.fixDisplayOrderAllGroups = runAllGroupsFixDisplayOrder;
   window.fixDatesBaggageAllGroups = runAllGroupsDatesBaggage;
 
-  log('Ready (v21.0). Exact Prices can read a CSV file (UG, UP, Market Sharing / Quad / Triple / Double). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
+  log('Ready (v21.1). A group run now WAITS for the group list to come back after each save (it could end early and miss groups). Exact Prices can read a CSV file (UG, UP, Market Sharing / Quad / Triple / Double). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
 })();
