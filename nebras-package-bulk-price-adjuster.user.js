@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nebras Package Bulk Price Adjuster
 // @namespace    nebras-tools
-// @version      21.1
+// @version      21.2
 // @description  Alt+Shift+G (one hotkey: group list = all groups, inside a group = that group) bulk-edit package/group data: room prices, child/infant, ticket costs, exact prices, activate/deactivate groups; optional PNR filter
 // @match        https://setup.nebraspk.com/*
 // @noframes
@@ -1724,7 +1724,7 @@
     stats.changed++;
   }
 
-  // The OPEN group form: Booking End Date and Ticket Date (Ticket Details tab) both
+  // The OPEN group form: Booking Start Date (= today), Booking End Date and Ticket Date (Ticket Details tab) both
   // become the DEPARTURE date (first date of the Group Title). Does not save (the
   // group loop does). A problem that only concerns this group (no date in the
   // title, a field not found) is logged and that field left as is.
@@ -1733,6 +1733,15 @@
     const target = parseDepartureDateFromTitle(title);
     if (!target) { log('Booking End Date / Ticket Date: no date range found in the Group Title (' + title + ') - left as is'); stats.failed++; return; }
     log('Group title "' + title + '" -> departure date', fmtDMY(target));
+
+    // Booking Start Date = TODAY. Set through the date box own API (setDateField), never
+    // by text: typed as m/d into a d/m box, 3 Dec became 12 March.
+    const startInput = findInputRightOfLabel(/^\s*booking\s*start\s*date\s*:?\s*\*?\s*$/i);
+    if (!startInput) { log('Booking Start Date: field not found on this form - left as is'); stats.failed++; }
+    else {
+      const now = new Date();
+      await setDateField(startInput, new Date(now.getFullYear(), now.getMonth(), now.getDate()), 'Booking Start Date', fmtDMY, stats);
+    }
 
     const endInput = findInputRightOfLabel(/^\s*booking\s*end\s*date\s*:?\s*\*?\s*$/i);
     if (!endInput) { log('Booking End Date: field not found on this form - left as is'); stats.failed++; }
@@ -1847,7 +1856,7 @@
   async function runAllGroupsDatesBaggage(doDates, baggageRows = null, durationFilter = null, sectorDateList = null) {
     const map = baggageRows && baggageRows.length ? buildProviderMap(baggageRows) : null; // key -> "20/30 KG"
     const parts = [];
-    if (doDates) parts.push('Booking End Date + Ticket Date = departure date');
+    if (doDates) parts.push('Booking Start Date = today + Booking End Date + Ticket Date = departure date');
     if (map) parts.push('Baggage by PNR (' + map.size + ' key(s))');
     log('=== DATES / BAGGAGE: ' + parts.join(' + ') + ', all groups ===');
     const stats = { changed: 0, same: 0, failed: 0 };
@@ -1935,7 +1944,7 @@
     },
     dates: {
       label: 'Dates / Baggage',
-      current: 'In the currently open group: tick Dates to set Booking End Date and Ticket Date to the departure date of the Group Title, and/or type the baggage as two numbers (e.g. 20/30 KG = Departure 20 KG, Return 30 KG; no PNR needed). Does not save automatically.',
+      current: 'In the currently open group: tick Dates to set Booking Start Date to today and Booking End Date and Ticket Date to the departure date of the Group Title, and/or type the baggage as two numbers (e.g. 20/30 KG = Departure 20 KG, Return 30 KG; no PNR needed). Does not save automatically.',
       allGroups: 'Opens every group (sold-out ones included), fixes the ticked dates and/or the baggage, Save and Close, next group. With baggage rows (PNR or group number, then e.g. 20/30 KG) only the groups of those keys are opened, in the order pasted (the PNR box above is then not used).',
       common: 'Both parts are optional. Baggage needs exactly two numbers per row (first = Departure, second = Return); the box gets "<number> KG". A row without two numbers is logged and its group left alone. A value that is already right is not changed.',
     },
@@ -2039,7 +2048,7 @@
 
         <div id="bpa-panel-dates" class="bpa-panel">
           <div class="bpa-checkbox-row">
-            <label><input type="checkbox" id="bpa-dates-fix" /> Dates: Booking End Date + Ticket Date = the departure date of the Group Title</label>
+            <label><input type="checkbox" id="bpa-dates-fix" /> Dates: Booking Start Date = today; Booking End Date + Ticket Date = the departure date of the Group Title</label>
           </div>
           <label id="bpa-baggage-label">Baggage — optional</label>
           <textarea id="bpa-baggage-textarea" rows="6" spellcheck="false"></textarea>
@@ -2356,5 +2365,5 @@
   window.fixDisplayOrderAllGroups = runAllGroupsFixDisplayOrder;
   window.fixDatesBaggageAllGroups = runAllGroupsDatesBaggage;
 
-  log('Ready (v21.1). A group run now WAITS for the group list to come back after each save (it could end early and miss groups). Exact Prices can read a CSV file (UG, UP, Market Sharing / Quad / Triple / Double). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
+  log('Ready (v21.2). Dates mode now also sets Booking Start Date = TODAY (through the date box own API, so day and month can never swap). A group run now WAITS for the group list to come back after each save (it could end early and miss groups). Exact Prices can read a CSV file (UG, UP, Market Sharing / Quad / Triple / Double). Package work (room prices, exact prices, display order) now opens the Packages tab by itself, like the provider / baggage modes open theirs. The one-time dates / baggage fixes are now the Dates / Baggage mode of the Alt+Shift+G popup (Alt+Shift+B is gone); baggage per PNR: 4SQ3D4 <tab> 20/30 KG. A PNR can be ANY length now (matched against the real PNR column, no length limit). The PNR box and the provider rows also accept GROUP NUMBERS (UG-101065, 101065). Ticket Costs: tick Exact fare to SET the fares instead of adding/subtracting. Ticket Costs can also set the Service Provider by PNR; Ctrl+Enter applies from anywhere in the popup. Alt+Shift+B = one-time fix of Booking End Date AND Ticket Date (both = departure date from the Group Title) for every visible group. Alt+Shift+G = bulk edit - on the Umr Group list it edits all groups, inside a group only that group (skips 0-seat groups; optional day-duration filter parsed from the Group Title, and optional PNR filter: paste PNRs in any format, groups are opened in the order you pasted them). Exact Prices and Fix Display Order both skip packages that already match. Every run auto-downloads a full log .txt when it finishes.');
 })();
